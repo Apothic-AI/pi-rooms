@@ -53,6 +53,23 @@ export interface RoomsConfig {
   staleAfterMs: number;
   /** Inbox fallback poll interval, for filesystems where watch is unreliable. */
   pollMs: number;
+  /**
+   * Ask the hibernation helper to wake a recipient that holds no live session.
+   *
+   * On by default: a message to a parked lane is otherwise a file nothing can
+   * read. Off means every send stays local to the sender's filesystem and the
+   * notice says the wake path is switched off, so the outcome is still visible.
+   */
+  wakeOnAbsent: boolean;
+  /**
+   * Executable that answers `status <lane> --json` and `wake <lane> --json`.
+   *
+   * `rez` is the fleet's implementation. Set it to something else for another
+   * harness; `wakeOnAbsent: false` is the way to switch waking off.
+   */
+  wakeCommand: string;
+  /** Bound on each helper call. A helper that does not answer is killed. */
+  wakeTimeoutMs: number;
 }
 
 export const DEFAULTS: RoomsConfig = {
@@ -64,6 +81,9 @@ export const DEFAULTS: RoomsConfig = {
   pollMs: 2000,
   maxDeliverPerFlush: 5,
   staleAfterMs: 900_000,
+  wakeOnAbsent: true,
+  wakeCommand: "rez",
+  wakeTimeoutMs: 8000,
 };
 
 export function configPath(paths: Paths): string {
@@ -111,5 +131,13 @@ export function loadConfig(paths: Paths): RoomsConfig {
     pollMs: number(input.pollMs, DEFAULTS.pollMs),
     maxDeliverPerFlush: number(input.maxDeliverPerFlush, DEFAULTS.maxDeliverPerFlush),
     staleAfterMs: number(input.staleAfterMs, DEFAULTS.staleAfterMs),
+    // Only an explicit `false` disables waking: a config that never mentions it
+    // keeps the default, and a broken value cannot silently remove the wake path.
+    wakeOnAbsent: typeof input.wakeOnAbsent === "boolean" ? input.wakeOnAbsent : DEFAULTS.wakeOnAbsent,
+    wakeCommand:
+      typeof input.wakeCommand === "string" && input.wakeCommand.trim().length > 0
+        ? input.wakeCommand.trim()
+        : DEFAULTS.wakeCommand,
+    wakeTimeoutMs: number(input.wakeTimeoutMs, DEFAULTS.wakeTimeoutMs),
   };
 }

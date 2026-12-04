@@ -58,6 +58,7 @@ import {
   type Room,
 } from "./src/store.ts";
 import { claimPin, listPins, pinPath, readPinFile, resolvePin, writePinFile } from "./src/pins.ts";
+import { wakeHibernated, type WakeOutcome } from "./src/wake.ts";
 import {
   createRoomsMessagePresentation,
   flushRoomsMessageViewWrites,
@@ -355,16 +356,66 @@ export default function (pi: ExtensionAPI): void {
   // -------------------------------------------------------------------------
 
   /** A sender-side observation, not a delivery acknowledgement or queue policy. */
-  function queueMessage(active: SessionState, message: Delivery): { written: string[]; notice: string } {
+  async function queueMessage(active: SessionState, message: Delivery): Promise<{ written: string[]; notice: string }> {
     const written = deliver(active.paths, message);
     const live = new Set(listAgents(active.paths).map((agent) => agent.name));
     for (const name of live) active.absentNotices.delete(name);
     const absent = written.filter((name) => !live.has(name) && !active.absentNotices.has(name));
     for (const name of absent) active.absentNotices.add(name);
+    if (absent.length === 0) return { written, notice: "" };
+    // A message to a lane with no live session is a file nothing can read. Ask
+    // the hibernation helper about each such name, in parallel and bounded, so
+    // the send does not wait on one lane at a time and cannot hang on a helper
+    // that never answers. A failure here is reported, never thrown: the message
+    // is already queued and the send is still a send.
+    const outcomes = await Promise.all(
+      absent.map(async (name) => ({
+        name,
+        outcome: await wakeHibernated(name, {
+          enabled: active.config.wakeOnAbsent,
+          command: active.config.wakeCommand,
+          timeoutMs: active.config.wakeTimeoutMs,
+          wakeTimeoutMs: active.config.wakeTimeoutMs,
+        }),
+      })),
+    );
     return {
       written,
-      notice: absent.length === 0 ? "" : `\nNo live holder observed for ${absent.join(", ")}. Queue preserved without expiry; this is not a delivery acknowledgement.`,
+      notice:
+        `\nNo live holder observed for ${absent.join(", ")}. Queue preserved without expiry; this is not a delivery acknowledgement.` +
+        outcomes.map(({ name, outcome }) => `\n${describeWake(name, outcome)}`).join(""),
     };
+  }
+
+  /**
+   * One line per recipient the send could not see, saying exactly what was done
+   * about it and what it means. Silence is the failure this exists to prevent:
+   * a message that wakes nobody must say so where the sender can read it.
+   */
+  function describeWake(name: string, outcome: WakeOutcome): string {
+    switch (outcome.kind) {
+      case "woken": {
+        const keeper =
+          outcome.keeperPid == null
+            ? "a keeper was started"
+            : `keeper pid ${outcome.keeperPid} ${outcome.restarted ? "was restored" : "will consume the request"}`;
+        return `${name} is hibernated with no live keeper, so a wake was requested: ${keeper}, and it reads this inbox on resume.`;
+      }
+      case "watched":
+        return `${name} is hibernated and keeper pid ${outcome.keeperPid} is alive and polls this inbox, so no wake request was written; that keeper resumes the lane on its next tick.`;
+      case "awake":
+        return `${name} is recorded ${outcome.state}, not hibernated, but no session holds the name: nothing will read the inbox until one joins under it.`;
+      case "not-a-lane":
+        return `${name} is not a hibernated lane (${outcome.reason}), so nothing can be woken: the message stays queued until a session joins under that name.`;
+      case "unavailable":
+        return `${name} has no live holder and no hibernation helper could be run (${outcome.reason}); the message is queued and nothing will wake it.`;
+      case "failed":
+        return `${name} has no live holder and the wake failed: ${outcome.reason}. The message stays queued, and the lane needs a manual wake.`;
+      case "timed-out":
+        return `${name} has no live holder and the wake timed out after ${outcome.afterMs}ms; the message stays queued and the lane may or may not have started.`;
+      case "disabled":
+        return `${name} has no live holder and waking on send is off (wakeOnAbsent: false in the pi-rooms config), so nothing will wake it.`;
+    }
   }
 
   function render(message: Delivery, staleAfterMs = Number.POSITIVE_INFINITY): string {
@@ -891,7 +942,7 @@ export default function (pi: ExtensionAPI): void {
         text: body,
         sentAt: nowIso(),
       };
-      const { written, notice } = queueMessage(active, message);
+      const { written, notice } = await queueMessage(active, message);
       const missing = recipients.filter((r) => !written.includes(r));
       return text(
         `Queued to ${written.length} agent(s)${missing.length > 0 ? `; skipped ${missing.join(", ")}` : ""}. id ${message.id}\n` +
@@ -952,7 +1003,7 @@ export default function (pi: ExtensionAPI): void {
           sentAt: nowIso(),
           recipients: room.members.filter((m) => m !== active.name),
         });
-        const { notice } = queueMessage(active, {
+        const { notice } = await queueMessage(active, {
           id: randomUUID(),
           from: active.name,
           to: room.members.filter((m) => m !== active.name),
@@ -973,7 +1024,7 @@ export default function (pi: ExtensionAPI): void {
         sentAt: nowIso(),
         replyTo: original.id,
       };
-      const { written, notice } = queueMessage(active, message);
+      const { written, notice } = await queueMessage(active, message);
       return text(`Replied to ${written.length} recipient(s): ${written.join(", ")}.` + notice, {
         id: message.id,
         delivered: written,
@@ -1131,7 +1182,7 @@ export default function (pi: ExtensionAPI): void {
         sentAt: nowIso(),
         recipients,
       });
-      const { notice } = queueMessage(active, {
+      const { notice } = await queueMessage(active, {
         id: randomUUID(),
         from: active.name,
         to: recipients,

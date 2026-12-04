@@ -335,7 +335,10 @@ the room instead, so the answer lands in the history.
   "roomDelivery": "followUp",
   "pollMs": 2000,
   "maxDeliverPerFlush": 5,
-  "staleAfterMs": 900000
+  "staleAfterMs": 900000,
+  "wakeOnAbsent": true,
+  "wakeCommand": "rez",
+  "wakeTimeoutMs": 8000
 }
 ```
 
@@ -349,12 +352,42 @@ the room instead, so the answer lands in the history.
 | `pollMs` | `2000` | Inbox fallback poll, for filesystems where `watch` is unreliable |
 | `maxDeliverPerFlush` | `5` | Most messages handed to a session per tick. The rest stay queued, in arrival order, and follow on the next tick — a lane coming back from a long turn is not injected with the whole backlog at once. Only the first message of each tick asks for a turn |
 | `staleAfterMs` | `900000` | Messages queued longer than this (15 min) are rendered with an explicit age prefix, so a catch-up cannot read as fresh conversation |
+| `wakeOnAbsent` | `true` | Ask the hibernation helper to wake a recipient that holds no live session. See [Waking a hibernated lane](#waking-a-hibernated-lane) |
+| `wakeCommand` | `"rez"` | Executable that answers `status <lane> --json` and `wake <lane> --json` |
+| `wakeTimeoutMs` | `8000` | Bound on each helper call; a helper that does not answer is killed and the sender is told |
 
 There is no summary mode: every queued message is handed over in full. A digest
 would have to archive a body nothing can fetch back — `rooms_read` covers rooms
 only, and there is no tool that reads a direct message — so bounding is the only
 delivery-time mechanism here, and the age prefix the only delivery-time
 compression. A truncation threshold, below, cuts on the way in instead.
+
+### Waking a hibernated lane
+
+A queued message is a file in the recipient's inbox, and a hibernated lane has no
+process to read it. On a send to a name with no live holder, the sender asks
+`wakeCommand` — `rez status <lane> --json`, then `rez wake <lane> --json` — and
+reports what happened in its own tool result:
+
+- **parked, keeper alive** — the keeper already polls that inbox and resumes the
+  lane, so no wake request is written. Writing one anyway would leave it
+  unconsumed when the keeper resumes from the inbox, and the next keeper would
+  consume it and wake a lane that no longer has mail.
+- **parked, no live keeper** — `rez wake` writes the wake request *and* restores
+  the missing keeper, so it is one call. The request is a start signal with no
+  message body: the inbox file remains the only copy, and the lane reads it once
+  on resume.
+- **not a lane, helper missing, helper failed, or helper hung** — the sender is
+  told which, with the helper's own reason, and the message stays queued.
+
+Waking is a start signal, never an acknowledgement: a wake does not move the
+message out of the queue, does not stamp `deliveredAt`, and nothing implies the
+lane has read it. Queued/delivered receipts mean exactly what they meant before.
+
+The probe is bounded, runs in parallel across recipients, and never throws; a
+machine without the helper still sends. A name is reported once per session
+(the same dedupe the absence notice already had), so a failed wake is not
+retried by the next message in the same session.
 
 ### Message truncation
 
