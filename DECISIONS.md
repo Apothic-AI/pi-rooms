@@ -57,3 +57,57 @@ append an entry after landing a change. A few lines per entry, not an essay.
 - **If reverted:** sends to a parked lane with no live keeper go back to being a file
   nothing can read, reported only as "no live holder", and `unblock`-style sends to a
   name that is not a lane stop saying so.
+
+### 2026-12-04 — delivery is paced by the recipient's own run, and counted before it is believed
+
+- **Date:** 2026-12-04
+- **Problem:** swarm-c0l.9.5 (FT-26). Three operator observations of a message that
+  queued and never arrived, then arrived as a flood mid-turn that derailed a lane
+  until ESC. Frequency was unmeasured, so nothing could be shown to be repaired.
+  The store has two states and no ack — `queued` when written, `delivered` when the
+  recipient's session records `deliveredAt` — and the two claims that were being
+  conflated are about different files.
+- **Change:** two things. (1) `tools/deliverability.mjs`, a read-only counter that
+  states the three facts separately per (message, recipient): `queuedAt`, the
+  receipt's `deliveredAt` (plus the archive's, when it disagrees), and whether a
+  session transcript actually contains the message — joined on the persisted
+  `custom_message` / `pi_rooms_message` / `details.id`, with a body comparison.
+  A transcript sighting is attributed to a recipient only when the message has
+  exactly one recipient; a room fan-out's record names the recipient list, not
+  which copy the session was handed, so it stays message-level. (2) `index.ts`
+  hands over at most one bounded batch per agent run: while this session's run is
+  active, the remainder stays queued (still honestly `queued` in its receipt) and
+  is released on `agent_settled`, or after the new `settleHoldMs` (60 s) so a run
+  that never settles cannot wedge the queue.
+- **Why this approach:** measured first. Live store, 5,225 messages / 6,932
+  recipient rows: handoff p50 57 ms (DM) and 76 ms (room), but the model saw the
+  message at p50 3.1 s / p90 41.6 s / p99 203 s for a DM and p50 2130 s / p90
+  5585 s / max 6943 s for a room. So the extension was handing the whole backlog
+  over inside a second or two and calling it delivered while pi held it; bounding
+  the flush alone (`maxDeliverPerFlush: 5` with a 250 ms continuation) only shapes
+  the batch, not what lands at the recipient's next boundary. Pacing on
+  `agent_settled` uses the one signal this process actually has about its own run,
+  and `settleHoldMs` keeps the hold from becoming a new stuck queue. Rejected: a
+  digest (cannot be lossless — a DM body has no read tool, so summarising would
+  archive a body nothing can fetch back); switching `roomDelivery` to `steer`
+  (changes interrupt semantics the operator chose); a global rate limit (does not
+  distinguish "mid-run" from "idle", which is the actual condition); changing
+  `deliveredAt` to mean "the model read it" (the extension cannot observe that).
+- **Tested:** four new tests in `test/delivery.test.ts` pin the pacing — one batch
+  per run for room and for DM, the held remainder staying unstamped and in the
+  inbox, and the hold expiring so a never-settling run still drains. Pre-change:
+  0 of 80 assertions-across-runs passed (N=20 repetitions, every run failing all
+  four). Post-change: 80 of 80. Full package suite 210 pass / 0 fail; `tsc -p .`
+  exit 0. The counter's own verdicts are covered by
+  `test/deliverability.test.ts` (12 tests, hermetic store and transcripts),
+  including that a stamped message with no transcript record is *not* reported as
+  delivered-and-seen, that a fan-out sighting is never attributed to one
+  recipient, and that a handoff newer than the index snapshot is reported
+  unverifiable rather than undelivered. Live measurement recorded in
+  `/home/bitnom/.local/state/ft26-deliverability/`: DM/room lag, verdict counts,
+  burst sizes, and the 548 rows still queued (535 room) whose bodies exist only in
+  another recipient's session.
+- **If reverted:** a lane that comes back from a long run is handed the whole
+  backlog within about a second, and the model receives it at a single boundary —
+  the flood the operator reported returns, with receipts that call it delivered.
+  The counter is independent of the pacing change and can stay on its own.

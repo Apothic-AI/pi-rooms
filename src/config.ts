@@ -51,6 +51,16 @@ export interface RoomsConfig {
    * catch-up cannot masquerade as fresh conversation.
    */
   staleAfterMs: number;
+  /**
+   * Longest a bounded batch's remainder waits for the recipient's run to settle.
+   *
+   * While this session's own agent run is active, a handed-over message joins
+   * pi's queue and is delivered at the next boundary anyway, so the remainder is
+   * held until the run settles: one bounded batch per run, not the whole backlog
+   * at once. The hold expires after this many milliseconds so a run that never
+   * settles cannot wedge the queue — the remainder is handed over regardless.
+   */
+  settleHoldMs: number;
   /** Inbox fallback poll interval, for filesystems where watch is unreliable. */
   pollMs: number;
   /**
@@ -81,6 +91,7 @@ export const DEFAULTS: RoomsConfig = {
   pollMs: 2000,
   maxDeliverPerFlush: 5,
   staleAfterMs: 900_000,
+  settleHoldMs: 60_000,
   wakeOnAbsent: true,
   wakeCommand: "rez",
   wakeTimeoutMs: 8000,
@@ -131,6 +142,7 @@ export function loadConfig(paths: Paths): RoomsConfig {
     pollMs: number(input.pollMs, DEFAULTS.pollMs),
     maxDeliverPerFlush: number(input.maxDeliverPerFlush, DEFAULTS.maxDeliverPerFlush),
     staleAfterMs: number(input.staleAfterMs, DEFAULTS.staleAfterMs),
+    settleHoldMs: number(input.settleHoldMs, DEFAULTS.settleHoldMs),
     // Only an explicit `false` disables waking: a config that never mentions it
     // keeps the default, and a broken value cannot silently remove the wake path.
     wakeOnAbsent: typeof input.wakeOnAbsent === "boolean" ? input.wakeOnAbsent : DEFAULTS.wakeOnAbsent,

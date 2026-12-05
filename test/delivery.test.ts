@@ -590,3 +590,111 @@ test("a holder that leaves before the next grace tick does not restart delivery"
     await harness.shutdown();
   }
 });
+
+// ---------------------------------------------------------------------------
+// One bounded batch per run.
+//
+// The live counter (`tools/deliverability.mjs`) measured the two paths against
+// the real store: a handoff happens 57-76 ms after queueing, while the model
+// sees the message at p50 3.1 s for a direct message and p50 2130 s (p90 5585 s)
+// for a room post. The extension was handing the whole backlog to pi within a
+// second or two and calling it delivered, so what arrived at the recipient's
+// next boundary was the entire pile. These tests pin the pacing: while this
+// session's own run is active, one bounded batch is handed over; the remainder
+// waits for `agent_settled`, and stays honestly queued until then.
+// ---------------------------------------------------------------------------
+
+async function emit(harness: Harness, event: string, cwd = "/scratch/lane") {
+  const handler = harness.handlers.get(event);
+  if (handler == null) return false;
+  await handler({}, ctx(cwd));
+  return true;
+}
+
+test("a room backlog queued during a run hands over one batch per run, not the whole pile", async () => {
+  const dir = base();
+  configure(dir, { pollMs: 60_000 });
+  const harness = load(dir, { PI_ROOMS_NAME: "lane" });
+  await start(harness);
+  // The recipient is already mid-run when the mail arrives.
+  assert.equal(await emit(harness, "agent_start"), true, "the extension listens for its own run");
+  for (let i = 0; i < 12; i += 1) queue(dir, "lane", { index: i, room: "ops", roomSeq: i, text: `r${i}` });
+
+  await sleep(600); // several 250 ms continuations
+  assert.equal(harness.sent.length, 5, "one bounded batch per run");
+
+  // A turn boundary inside the run is not a delivery boundary for a followUp.
+  await emit(harness, "turn_end");
+  await sleep(400);
+  assert.equal(harness.sent.length, 5, "a turn boundary does not release the remainder");
+
+  await emit(harness, "agent_settled");
+  for (let i = 0; i < 40 && harness.sent.length < 12; i += 1) await sleep(50);
+  await harness.shutdown();
+  assert.equal(harness.sent.length, 12, "the tail drains too: pacing is not a wedge");
+  assert.equal(
+    new Set(harness.sent.map((entry) => entry.text.split("\n\n")[1].trim())).size,
+    12,
+    "every message is handed over exactly once",
+  );
+});
+
+test("a direct-message backlog is paced the same way while a run is active", async () => {
+  const dir = base();
+  configure(dir, { pollMs: 60_000 });
+  const harness = load(dir, { PI_ROOMS_NAME: "lane" });
+  await start(harness);
+  await emit(harness, "agent_start");
+  for (let i = 0; i < 9; i += 1) queue(dir, "lane", { index: i, text: `d${i}` });
+
+  await sleep(600);
+  assert.equal(harness.sent.length, 5, "one bounded batch per run, direct messages included");
+  assert.ok(
+    harness.sent.every((entry) => entry.deliverAs === "steer"),
+    "the configured mode is untouched",
+  );
+
+  await emit(harness, "agent_settled");
+  await sleep(150);
+  assert.equal(harness.sent.length, 9, "the remainder follows the settle");
+  await harness.shutdown();
+});
+
+test("a held remainder stays honestly queued until it is handed over", async () => {
+  const dir = base();
+  configure(dir, { pollMs: 60_000 });
+  const harness = load(dir, { PI_ROOMS_NAME: "lane" });
+  await start(harness);
+  await emit(harness, "agent_start");
+  const ids: string[] = [];
+  for (let i = 0; i < 12; i += 1) ids.push(queue(dir, "lane", { index: i, room: "ops", roomSeq: i }));
+
+  await sleep(600);
+
+  const paths = resolvePaths(dir);
+  const handedOver = ids.filter((id) => readReceipts(paths, id)?.receipts.lane?.deliveredAt != null);
+  assert.equal(handedOver.length, 5, "exactly the handed-over batch is stamped");
+  assert.equal(harness.sent.length, 5);
+  const stillQueued = ids.filter((id) => readReceipts(paths, id)?.receipts.lane?.deliveredAt == null);
+  assert.equal(stillQueued.length, 7, "the held remainder is not stamped delivered");
+  const inboxFiles = fs.readdirSync(path.join(dir, "inbox", "lane")).filter((file) => file.endsWith(".json"));
+  assert.equal(inboxFiles.length, 7, "and its files are still waiting in the inbox");
+
+  await harness.shutdown();
+});
+
+test("a run that never settles does not wedge the remainder", async () => {
+  const dir = base();
+  configure(dir, { pollMs: 60_000, settleHoldMs: 400 });
+  const harness = load(dir, { PI_ROOMS_NAME: "lane" });
+  await start(harness);
+  await emit(harness, "agent_start");
+  for (let i = 0; i < 7; i += 1) queue(dir, "lane", { index: i, room: "ops", roomSeq: i });
+
+  await sleep(200);
+  assert.equal(harness.sent.length, 5, "one batch during the run");
+
+  for (let i = 0; i < 60 && harness.sent.length < 7; i += 1) await sleep(50);
+  await harness.shutdown();
+  assert.equal(harness.sent.length, 7, "the hold expires and the tail is handed over anyway");
+});

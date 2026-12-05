@@ -81,6 +81,18 @@ interface SessionState {
   continuation: NodeJS.Timeout | null;
   /** Inbox the pending continuation drains, so a takeover can cancel it. */
   continuationName: string | null;
+  /**
+   * True between this session's `agent_start` and `agent_settled`.
+   *
+   * It is the only signal the extension has about whether pi is mid-run, and the
+   * handoff decision depends on it: while a run is in progress a handed message
+   * joins pi's own queue and is not seen sooner for being handed earlier.
+   */
+  runActive: boolean;
+  /** A bounded batch was already handed over during the current run. */
+  deliveredThisRun: boolean;
+  /** When the current held remainder started waiting for the run to settle. */
+  holdStartedAt: number | null;
   /** Inboxes of names this session has left, still being drained for a grace window. */
   grace: Map<string, { timer: NodeJS.Timeout; stop: NodeJS.Timeout; until: number }>;
   draining: boolean;
@@ -251,6 +263,9 @@ export default function (pi: ExtensionAPI): void {
       poller: null,
       continuation: null,
       continuationName: null,
+      runActive: false,
+      deliveredThisRun: false,
+      holdStartedAt: null,
       grace: new Map(),
       draining: false,
       pinKey: null,
@@ -502,6 +517,19 @@ export default function (pi: ExtensionAPI): void {
       abandonOldDrain(active, name);
       return;
     }
+    // One bounded batch per run. While the agent is running, a handoff lands in
+    // pi's own queue and is delivered at the next boundary regardless, so a
+    // second batch does not arrive sooner — it only enlarges what the model
+    // receives at once. The remainder stays queued (and stays honestly queued in
+    // its receipt) until the run settles, or until `settleHoldMs` expires: a run
+    // that never settles must not be able to wedge this session's own queue.
+    const holding = active.holdStartedAt;
+    const holdingExpired = holding != null && Date.now() - holding >= active.config.settleHoldMs;
+    if (active.runActive && active.deliveredThisRun && !holdingExpired) {
+      scheduleNextFlush(context, name);
+      return;
+    }
+    if (holdingExpired) active.holdStartedAt = null;
     active.draining = true;
     let more = false;
     let lostName = false;
@@ -538,6 +566,7 @@ export default function (pi: ExtensionAPI): void {
         // handoff so a crash between the two reports "queued" rather than a
         // delivery that never happened. injectedAt records that this flush is the
         // one that handed it over.
+        active.deliveredThisRun = true;
         archive(active.paths, name, entry.file, entry.message, { injectedAt });
       }
     } catch {
@@ -546,12 +575,22 @@ export default function (pi: ExtensionAPI): void {
       active.draining = false;
     }
     // A lost name is not a remainder: nothing may be scheduled to drain it again.
-    if (more && !lostName) scheduleNextFlush(context, name);
+    if (more && !lostName) {
+      scheduleNextFlush(context, name);
+    } else if (!more) {
+      active.holdStartedAt = null;
+    }
   }
 
   /**
-   * Continue a bounded flush shortly after it stopped, rather than waiting for the
-   * poller: a burst of 20 messages should not take 8 poll intervals to arrive.
+   * Continue a bounded flush, unless a run is in progress.
+   *
+   * The remainder is not dropped and is not delivered early: while the session's
+   * own run is active, pi already holds the batch it was given and hands it over
+   * at the next boundary, so handing more only builds a pile that arrives at
+   * once — the flood this paces. The hold ends when the run settles (see the
+   * `agent_settled` handler), and after `settleHoldMs` regardless, so a session
+   * whose run never settles cannot wedge its own queue.
    *
    * The eligibility check is repeated here and again inside the timer, because a
    * takeover can land between scheduling and firing.
@@ -573,11 +612,42 @@ export default function (pi: ExtensionAPI): void {
         abandonOldDrain(active, name);
         return;
       }
+      const holding = active.holdStartedAt ?? Date.now();
+      if (active.runActive && Date.now() - holding < active.config.settleHoldMs) {
+        active.holdStartedAt = holding;
+        scheduleNextFlush(context, name);
+        return;
+      }
+      // Left in place on purpose: flush() re-checks the same deadline, and
+      // clearing it here would let the gate below hold the batch again.
+      active.holdStartedAt = holding;
       flush(context, name === active.name ? undefined : name);
     }, CONTINUATION_MS);
     timer.unref();
     active.continuation = timer;
     active.continuationName = name;
+    active.holdStartedAt ??= Date.now();
+  }
+
+  /**
+   * The run is over: hand the held remainder over now.
+   *
+   * A settled session will not continue on its own, so this is the one moment at
+   * which the next bounded batch starts a turn of its own instead of joining a
+   * pile. Clearing the timer first is what makes the flush the only handoff.
+   */
+  function releaseRemainder(context: ExtensionContext): void {
+    const active = session;
+    if (active == null) return;
+    const name = active.continuationName ?? active.name;
+    if (active.continuation == null && active.holdStartedAt == null) return;
+    cancelContinuation(active);
+    active.holdStartedAt = null;
+    if (!canDrain(active, name)) {
+      abandonOldDrain(active, name);
+      return;
+    }
+    flush(context, name === active.name ? undefined : name);
   }
 
   /** Drop a queued continuation, for one name when given, or for any. */
@@ -711,6 +781,24 @@ export default function (pi: ExtensionAPI): void {
     if (ctx.hasUI) {
       ctx.ui.setStatus("pi-rooms", `rooms: ${active.name}`);
     }
+  });
+
+  pi.on("agent_start", () => {
+    const active = session;
+    if (active == null) return;
+    active.runActive = true;
+    active.deliveredThisRun = false;
+  });
+
+  // `agent_settled` is the boundary at which pi will not continue on its own, so
+  // it is the honest place to release a held remainder: the next batch then
+  // starts a turn instead of joining the queue of a turn already running.
+  pi.on("agent_settled", (_event, ctx) => {
+    const active = session;
+    if (active == null) return;
+    active.runActive = false;
+    active.deliveredThisRun = false;
+    releaseRemainder(ctx);
   });
 
   pi.on("session_shutdown", async () => {

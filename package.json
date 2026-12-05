@@ -33,6 +33,7 @@
   "files": [
     "index.ts",
     "src",
+    "tools",
     "README.md",
     "LICENSE"
   ],

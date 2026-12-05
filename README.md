@@ -240,6 +240,40 @@ claimed more than it observed would be worse than no receipt at all. "Queued but
 not delivered" is a real and useful signal: it means the recipient's session is
 not running, or its inbox watcher never fired.
 
+### Counting delivery: `tools/deliverability.mjs`
+
+A receipt says the extension handed a message over. It does not say the
+recipient's session ever held it, and it is not an acknowledgement. This tool
+reports the three facts separately, for one id or for a whole store:
+
+```bash
+node tools/deliverability.mjs <message-id> [...]   # per recipient
+node tools/deliverability.mjs                      # aggregate
+node tools/deliverability.mjs --json --index /tmp/rooms-index.json
+```
+
+Per recipient it prints `queuedAt`, the receipt's `deliveredAt`, the archive's
+`deliveredAt` when they disagree, whether a copy is still in the inbox, whether a
+session transcript actually contains the message (joined on the persisted
+`custom_message` / `pi_rooms_message` / `details.id`), whether the persisted body
+matches the queued body, and a verdict:
+
+| Verdict | Meaning |
+|---|---|
+| `delivered-and-seen` | stamped, and this recipient's own transcript holds it |
+| `delivered-handoff-only` | stamped, only a message-level sighting: the handoff is proven, the identity is not |
+| `delivered-not-seen` | stamped, no transcript record at all |
+| `delivered-unverifiable` | the handoff predates the scanned transcript window, or postdates the index snapshot |
+| `receipt-lags-handoff` | no stamp, but the recipient's archive copy exists |
+| `receipt-lags-delivery` | no stamp, but this recipient's transcript holds it |
+| `queued-and-unseen` | still in the inbox; `sightedElsewhere` marks a body that exists in another recipient's session |
+| `vanished` | no stamp, no archive, no copy anywhere |
+
+**No evidence of non-delivery is never reported as delivery works.** An
+unverifiable row stays unverifiable, and a fan-out's transcript record is not
+attributed to any one recipient: the record carries the message's recipient list,
+not which copy the session was handed.
+
 When a send observes no live holder for a queued target, the sender's tool reply
 says so. The queue is preserved **without expiry, bounce, or deletion**; this is
 only a presence observation, not a delivery acknowledgement. The notice is once
@@ -336,6 +370,7 @@ the room instead, so the answer lands in the history.
   "pollMs": 2000,
   "maxDeliverPerFlush": 5,
   "staleAfterMs": 900000,
+  "settleHoldMs": 60000,
   "wakeOnAbsent": true,
   "wakeCommand": "rez",
   "wakeTimeoutMs": 8000
@@ -350,8 +385,9 @@ the room instead, so the answer lands in the history.
 | `dmDelivery` | `"steer"` | A DM interrupts the receiver now |
 | `roomDelivery` | `"followUp"` | A room post is delivered when the receiver is idle |
 | `pollMs` | `2000` | Inbox fallback poll, for filesystems where `watch` is unreliable |
-| `maxDeliverPerFlush` | `5` | Most messages handed to a session per tick. The rest stay queued, in arrival order, and follow on the next tick — a lane coming back from a long turn is not injected with the whole backlog at once. Only the first message of each tick asks for a turn |
+| `maxDeliverPerFlush` | `5` | Most messages handed to a session per flush. While this session's own agent run is active, one flush is all that is handed over — the rest stay queued, in arrival order, until the run settles, because pi delivers them at a boundary either way and a bigger pile only arrives bigger. Only the first message of each flush asks for a turn |
 | `staleAfterMs` | `900000` | Messages queued longer than this (15 min) are rendered with an explicit age prefix, so a catch-up cannot read as fresh conversation |
+| `settleHoldMs` | `60000` | Longest a flush's remainder waits for this session's run to settle before being handed over anyway, so a run that never settles cannot wedge the queue |
 | `wakeOnAbsent` | `true` | Ask the hibernation helper to wake a recipient that holds no live session. See [Waking a hibernated lane](#waking-a-hibernated-lane) |
 | `wakeCommand` | `"rez"` | Executable that answers `status <lane> --json` and `wake <lane> --json` |
 | `wakeTimeoutMs` | `8000` | Bound on each helper call; a helper that does not answer is killed and the sender is told |
