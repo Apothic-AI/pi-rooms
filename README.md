@@ -551,6 +551,55 @@ on a room log is a complete view of that room.
 - Treat `rooms_who` as the live roster on Linux, and as advisory on macOS where
   the `/proc` checks are unavailable.
 
+## CLI (non-pi consumers)
+
+The extension owns this store. A consumer that is not a pi session (a Go core, a
+daemon, a shell script) drives it through `cli.ts` instead of reimplementing the
+format:
+
+```sh
+node cli.ts whoami
+node cli.ts read inbox --claim
+node cli.ts post my-room "hello"
+node cli.ts watch --room my-room --since 41
+```
+
+Every verb prints exactly one compact JSON object on stdout, success or failure;
+`watch` prints one JSON object per line and nothing else. The exit code is the
+machine contract and is not collapsed:
+
+| code | meaning |
+| --- | --- |
+| 0 | data returned / messages present |
+| 1 | refused: name held by a live process, or not a room member |
+| 2 | usage error (bad flags, unknown room, `read inbox --since`) |
+| 3 | NO NEW MESSAGES — the store is healthy and empty since the cursor |
+| 4 | STORE UNAVAILABLE — base missing/unreadable, or a write that cannot run |
+
+**Cursors.** A room's sequence is the line position in
+`rooms/<room>/log.jsonl`: per room, starting at 1, never stored. A consumer
+persists a `room -> seq` map and `--since N` (exclusive) replays exactly, with no
+message delivered twice. An inbox has **no** seq space: delivery IS the move from
+`inbox/<name>/` to `inbox/<name>/read/`, so `read inbox` lists the queue and
+`--claim` performs the move — the durable receipt. `read inbox --since` is
+refused rather than accepted and ignored, because inventing a cursor would migrate
+the store.
+
+**Identity** is the extension's resolution order, against the same `names.json`:
+`PI_ROOMS_NAME` > `session:` pin > `pane:` pin > `cwd:` pin > derived from cwd.
+`whoami` reports which rule applied, the pin file it came from, whether the name
+is currently registered, and whether the holder is this process (`--pid` asks
+about a wrapper's long-lived core). Registration is explicit —
+`register [--pid N]` writes the same `registry/<name>.json` a lane writes and
+refuses a name a live process holds. Read paths never claim a pin: a one-shot
+process that stamped one would leave a dead proc identity behind, which makes the
+extension refuse that pin for the lane that owns it.
+
+This is additive by operator constraint: pi lanes keep loading the extension, and
+nothing the CLI does rewrites, compacts or re-sequences the store. A read-only run
+leaves every file byte-identical — `test/verify-rooms-cli.py` asserts that with a
+digest and a positive control.
+
 ## Development
 
 ```sh

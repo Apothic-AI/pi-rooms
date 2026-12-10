@@ -111,3 +111,49 @@ append an entry after landing a change. A few lines per entry, not an essay.
   backlog within about a second, and the model receives it at a single boundary —
   the flood the operator reported returns, with receipts that call it delivered.
   The counter is independent of the pacing change and can stay on its own.
+
+### 2026-12-09 — a CLI for non-pi consumers (swarm-len0.1)
+
+- **Date:** 2026-12-09
+- **Problem:** Muse for Linux (Go core) needs to read and send on the rooms store
+  without reimplementing it. The operator constraint is additive: pi lanes keep the
+  extension, there is no migration, and the store is never rewritten, compacted or
+  re-sequenced.
+- **Change:** `cli.ts` (entry) plus `src/cli.ts` (logic), importing `store.ts`,
+  `pins.ts` and `config.ts` rather than restating the layout. Verbs: `whoami`,
+  `register`, `dm`, `post`, `read <room>|inbox`, `list`, `watch`. Every
+  non-watch verb prints one compact JSON object on stdout; `watch` prints one JSON
+  object per line and nothing else. Exit codes: 0 data, 1 refused, 2 usage, 3 NO NEW
+  MESSAGES, 4 STORE UNAVAILABLE. Two additive changes in `store.ts`: `archive()`
+  now returns whether THIS call performed the rename (the rename is the claim; the
+  extension ignores the value), and `drain()` takes `{repair:false}` so a read-only
+  listing does not delete files it cannot parse.
+- **Why this approach:** the store's own functions are the only way to keep one
+  format. Rejected: a Go port or a second JSONL parser (the defect this exists to
+  prevent); a seq/offset sidecar for the inbox (that IS the migration — the inbox
+  has no seq, so `read inbox --since` is refused rather than accepted and ignored);
+  claiming pins on read (a one-shot process would stamp a dead proc identity and lock
+  the lane out of its own pin — mutation A7 proves it); calling the extension's wake
+  path (a one-shot consumer must not spawn a keeper); enforcing
+  `maxSendsPerSession` per invocation (it is a per-session budget; a stateless CLI
+  would either no-op or refuse every send, so the gap is stated in the CLI's header
+  instead of faked). `register` is an extra verb because the identity paragraph
+  requires one; `--pid` lets a wrapper register a long-lived core and ask about it,
+  instead of the short-lived CLI process.
+- **Tested:** `test/verify-rooms-cli.py`, 61 checks, hermetic temp store, ~5 s, wired
+  as a merge control (fixture + `test/run.sh` line + `test/sets.tsv` row). RED was
+  measured twice: against a missing CLI, and against seven single-line/block
+  mutations of the CLI, each reddening its named arm — A1 (env ignored), B1
+  (`--since` inclusive), C5b (emit without winning the rename), D9b (frozen watch
+  cursor), B3 (exit 3 collapsed to 0), A7 (whoami claims the pin), C6 (inbox
+  `--since` accepted). The package suite is 210 pass / 0 fail with the symlinked dev
+  dependencies, and `tsc -p .` exits 0. The read-only arm was also measured on a
+  frozen copy of the live store (11,751 files, 51 MB): six read-only invocations,
+  including `watch --room beads-integration-r2 --since 66 --once` (2 valid lines of
+  a 68-post room), left the digest byte-identical at b34d784c7e2636…; the operator's
+  11,717-file snapshot digest could not be re-asserted because the live store keeps
+  growing, which is why the arm is the frozen copy plus the hermetic fixture.
+- **If reverted:** Muse must implement the store a second time or cannot integrate;
+  `archive` losing its boolean makes exactly-once claiming by a second consumer
+  impossible, and `drain` without `{repair:false}` makes a read-only run delete
+  unparseable queue entries.

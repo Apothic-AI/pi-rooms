@@ -30,8 +30,12 @@
       "./index.ts"
     ]
   },
+  "bin": {
+    "pi-rooms": "./cli.ts"
+  },
   "files": [
     "index.ts",
+    "cli.ts",
     "src",
     "tools",
     "README.md",

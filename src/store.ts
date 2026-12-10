@@ -777,8 +777,20 @@ export function markDelivered(paths: Paths, id: string, recipient: string, injec
   recordReceipt(paths, id, recipient, { deliveredAt: new Date().toISOString(), injectedAt });
 }
 
-/** Undelivered messages for one agent, oldest first. */
-export function drain(paths: Paths, name: string): PendingMessage[] {
+/**
+ * Undelivered messages for one agent, oldest first.
+ *
+ * `repair` — on by default — deletes a file this function cannot parse. That is the
+ * extension's flush behaviour: a corrupt queue entry must not wedge delivery
+ * forever. A caller that promises to leave the store untouched (the CLI's read-only
+ * listing) passes `{ repair: false }`, so it reports what is there and deletes
+ * nothing; the same files stay for the next flush to clear.
+ */
+export function drain(
+  paths: Paths,
+  name: string,
+  options: { repair?: boolean } = {},
+): PendingMessage[] {
   const dir = inboxDir(paths, name);
   let files: string[];
   try {
@@ -791,10 +803,12 @@ export function drain(paths: Paths, name: string): PendingMessage[] {
     const full = path.join(dir, file);
     const message = readJson<Delivery>(full);
     if (message == null) {
-      try {
-        fs.unlinkSync(full);
-      } catch {
-        /* ignore */
+      if (options.repair !== false) {
+        try {
+          fs.unlinkSync(full);
+        } catch {
+          /* ignore */
+        }
       }
       continue;
     }
@@ -808,6 +822,12 @@ export function drain(paths: Paths, name: string): PendingMessage[] {
  *
  * It is kept rather than deleted so `reply_all` can resolve a message id back
  * to its recipient set long after delivery.
+ *
+ * Returns **true only for the caller that performed the move**. The rename is the
+ * claim: two consumers that both listed the same inbox file can both call this,
+ * and exactly one wins. The extension ignores the result (its flush owns the
+ * inbox) but a second consumer needs it to emit a message exactly once — see the
+ * CLI's `read inbox --claim`.
  */
 export function archive(
   paths: Paths,
@@ -815,7 +835,7 @@ export function archive(
   file: string,
   message: Delivery,
   options: { injectedAt?: string } = {},
-): void {
+): boolean {
   const readDir = path.join(inboxDir(paths, name), "read");
   ensureDir(readDir);
   const target = path.join(readDir, path.basename(file));
@@ -832,11 +852,14 @@ export function archive(
   try {
     fs.renameSync(file, target);
   } catch {
-    return;
+    // Already moved by another consumer (or unreadable): this call did not claim
+    // the message, and must not report that it did.
+    return false;
   }
   writeJsonAtomic(path.join(readDir, `${message.id}.json`), stamped);
   markDelivered(paths, message.id, name, options.injectedAt);
   pruneReadHistory(paths, name);
+  return true;
 }
 
 function pruneReadHistory(paths: Paths, name: string): void {
