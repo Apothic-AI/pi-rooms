@@ -118,14 +118,46 @@ function run(command: string, args: string[], timeoutMs: number, env: NodeJS.Pro
   });
 }
 
+/**
+ * The helper's JSON reply, wherever it sits in stdout.
+ *
+ * The helper pretty-prints some replies and compacts others (`rez status
+ * --json` is indented, multi-line; its errors and `wake --json` are one line),
+ * and warnings go to stderr. Parse the whole document — never a single line:
+ * when this read only the last line, a sleeping lane's pretty status parsed
+ * as `}` and every absent recipient was reported "recorded unknown" instead
+ * of being woken (swarm-ji5y). The widest span from the first `{` is tried
+ * first, then shrunk from the end, so a warning line before the document or a
+ * trailer line after it cannot hide the reply.
+ */
+function jsonObjectFrom(text: string): unknown {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    /* not a lone JSON document */
+  }
+  const start = trimmed.indexOf("{");
+  if (start < 0) return null;
+  for (let end = trimmed.length; end > start; end -= 1) {
+    const slice = trimmed.slice(start, end).trim();
+    if (!slice.endsWith("}")) continue;
+    try {
+      return JSON.parse(slice);
+    } catch {
+      /* keep shrinking: a trailer after the document is not part of it */
+    }
+  }
+  return null;
+}
+
 /** The helper's own error text, from its JSON body or its stderr. */
 function reasonOf(result: RunResult): string {
-  const line = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
-  try {
-    const parsed = JSON.parse(line) as { error?: unknown };
-    if (typeof parsed.error === "string" && parsed.error.length > 0) return parsed.error;
-  } catch {
-    /* not JSON */
+  const parsed = jsonObjectFrom(result.stdout);
+  if (typeof parsed === "object" && parsed !== null) {
+    const error = (parsed as { error?: unknown }).error;
+    if (typeof error === "string" && error.length > 0) return error;
   }
   const stderr = result.stderr.trim();
   if (stderr.length > 0) return stderr.split("\n").filter(Boolean).pop()!;
@@ -133,13 +165,8 @@ function reasonOf(result: RunResult): string {
 }
 
 function jsonBody(result: RunResult): Record<string, unknown> | null {
-  const line = result.stdout.trim().split("\n").filter(Boolean).pop() ?? "";
-  try {
-    const parsed = JSON.parse(line);
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  const parsed = jsonObjectFrom(result.stdout);
+  return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
 }
 
 function pidOf(value: unknown): number {

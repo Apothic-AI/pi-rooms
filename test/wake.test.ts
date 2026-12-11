@@ -14,6 +14,12 @@
  * fixture lane reads a temp inbox. The real rez contract being mirrored is
  * `rez status <lane> --json` (exit 3 for an unknown lane) and
  * `rez wake <lane> --json` (writes a wake request, restores a dead keeper).
+ *
+ * The fake's `status` reply is pretty-printed (indented, multi-line) exactly
+ * as the real binary emits it. A compact fake is what let swarm-ji5y through:
+ * the parser read only the last line of stdout, which is the whole document
+ * when it is compact and just `}` when it is pretty. The end-to-end arm
+ * against the real binary lives in test/verify-rooms-wake.py.
  */
 
 import { test } from "node:test";
@@ -81,7 +87,7 @@ if (verb === "status") {
     process.stdout.write(JSON.stringify({ error: "no such lane: " + lane, exit_code: 3 }) + "\\n");
     process.exit(3);
   }
-  process.stdout.write(JSON.stringify({ lane, ...record }) + "\\n");
+  process.stdout.write(JSON.stringify({ lane, ...record }, null, 2) + "\\n");
   process.exit(0);
 }
 if (verb === "wake") {
